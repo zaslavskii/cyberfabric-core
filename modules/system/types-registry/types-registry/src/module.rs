@@ -7,7 +7,7 @@ use modkit::api::OpenApiRegistry;
 use modkit::contracts::SystemCapability;
 use modkit::{Module, ModuleCtx, RestApiCapability};
 use tracing::{debug, info};
-use types_registry_sdk::TypesRegistryClient;
+use types_registry_sdk::{RegisterResult, TypesRegistryClient};
 
 use crate::config::TypesRegistryConfig;
 use crate::domain::local_client::TypesRegistryLocalClient;
@@ -49,11 +49,13 @@ impl Module for TypesRegistryModule {
     async fn init(&self, ctx: &ModuleCtx) -> anyhow::Result<()> {
         info!("Initializing {} module", Self::MODULE_NAME);
 
-        let cfg: TypesRegistryConfig = ctx.config()?;
+        let mut cfg: TypesRegistryConfig = ctx.config()?;
         debug!(
             "Loaded types_registry config: entity_id_fields={:?}, schema_id_fields={:?}",
             cfg.entity_id_fields, cfg.schema_id_fields
         );
+
+        let seed_paths = std::mem::take(&mut cfg.seed_paths);
 
         let gts_config = cfg.to_gts_config();
         let repo = Arc::new(InMemoryGtsRepository::new(gts_config));
@@ -62,6 +64,27 @@ impl Module for TypesRegistryModule {
         self.service
             .set(service.clone())
             .map_err(|_| anyhow::anyhow!("{} module already initialized", Self::MODULE_NAME))?;
+
+        if !seed_paths.is_empty() {
+            let entities = crate::infra::seed_loader::load_seed_entities(&seed_paths)?;
+            if !entities.is_empty() {
+                let results = service.register(entities);
+                let failed: Vec<_> = results.iter().filter(|r| r.is_err()).collect();
+                if !failed.is_empty() {
+                    for f in &failed {
+                        if let RegisterResult::Err { gts_id, error } = f {
+                            tracing::error!(?gts_id, %error, "Seed entity registration failed");
+                        }
+                    }
+                    anyhow::bail!(
+                        "Seed entity registration failed: {}/{} entities failed",
+                        failed.len(),
+                        results.len()
+                    );
+                }
+                info!("Loaded {} seed entities from filesystem", results.len());
+            }
+        }
 
         let api: Arc<dyn TypesRegistryClient> = Arc::new(TypesRegistryLocalClient::new(service));
         ctx.client_hub().register::<dyn TypesRegistryClient>(api);
